@@ -1,21 +1,24 @@
-
+"""Pi side of the Pico link: knob and button messages in, lamp state out."""
 import threading
 import time
 
 import serial
 
-LINK_TIMEOUT = 2.0          # seconds without a knob message before we call the Pico gone
+LINK_TIMEOUT = 2.0          # seconds without a message before we call the Pico gone
 LAMP_MIN_CHANGE = 0.005     # only resend the lamp when it changes at least this much...
 LAMP_RESEND_SECONDS = 1.0   # ...or this often, so the Pico knows we're alive
 
 
 class PicoChassis:
-    """Reads knob values from the Pico on a background thread; sends it lamp state."""
+    """Reads the tuning knob, volume clicks and power presses from the Pico on a background
+    thread; sends it lamp state."""
 
     def __init__(self, port, baud):
-        self.tune_raw = None        # latest knob readings (None until the first message)
-        self.volume_raw = None
+        self.tune_raw = None        # latest tuning knob reading (None until the first message)
         self.bad_lines = 0
+        self._volume_steps = 0      # clicks and presses not yet taken by the main loop
+        self._presses = 0
+        self._lock = threading.Lock()
         self._last_seen = None
         self._last_lamp = None
         self._last_lamp_sent = 0.0
@@ -39,15 +42,34 @@ class PicoChassis:
 
     def _handle(self, line):
         parts = line.split()
-        if len(parts) == 3 and parts[0] == "K":
-            try:
-                self.tune_raw, self.volume_raw = int(parts[1]), int(parts[2])
-                self._last_seen = time.monotonic()
-                return
-            except ValueError:
-                pass
-        if line:
-            self.bad_lines += 1
+        try:
+            if len(parts) == 2 and parts[0] == "K":
+                self.tune_raw = int(parts[1])
+            elif len(parts) == 2 and parts[0] == "V":
+                steps = int(parts[1])
+                with self._lock:
+                    self._volume_steps += steps
+            elif parts == ["P"]:
+                with self._lock:
+                    self._presses += 1
+            else:
+                raise ValueError(line)
+            self._last_seen = time.monotonic()
+        except ValueError:
+            if line:
+                self.bad_lines += 1
+
+    def take_volume_steps(self):
+        """Volume clicks (+ up, - down) since the last call."""
+        with self._lock:
+            steps, self._volume_steps = self._volume_steps, 0
+        return steps
+
+    def take_presses(self):
+        """Power button presses since the last call."""
+        with self._lock:
+            presses, self._presses = self._presses, 0
+        return presses
 
     def send_lamp(self, brightness, flicker):
         """Send lamp state if it changed enough, or it's time for a keep-alive."""

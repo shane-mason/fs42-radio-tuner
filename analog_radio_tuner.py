@@ -93,6 +93,9 @@ class TuningDrift:
 
 KEY_RIGHT = b"\x1b[C"
 KEY_LEFT = b"\x1b[D"
+KEY_UP = b"\x1b[A"
+KEY_DOWN = b"\x1b[B"
+KEY_POWER = b" "
 
 
 def read_keys():
@@ -107,12 +110,14 @@ def read_keys():
     return buf
 
 
-def get_direction(buf):
-    """Turn buffered key bytes into (direction, quit). Direction is -1, 0 or +1."""
+def parse_keys(buf):
+    """Turn buffered key bytes into (direction, volume_steps, power_presses, quit).
+    Direction is -1, 0 or +1 (left/right); volume_steps is the net up/down count."""
     quit_requested = b"q" in buf or b"Q" in buf
     net = buf.count(KEY_RIGHT) - buf.count(KEY_LEFT)
     direction = (net > 0) - (net < 0)
-    return direction, quit_requested
+    volume_steps = buf.count(KEY_UP) - buf.count(KEY_DOWN)
+    return direction, volume_steps, buf.count(KEY_POWER), quit_requested
 
 
 class Dial:
@@ -186,7 +191,8 @@ class StaticMixer:
     PHANTOM_GAIN = 1.0      # phantom level = this x its (already capped) strength
 
     def __init__(self, phantom_layers=(), master_volume=0.8):
-        self.master_volume = master_volume  # the volume knob: applied after everything else
+        self.master_volume = master_volume  # overall level of our static, applied after everything else
+        self._power = 1.0
         self._station_strength = 0.0
         self._phantom_strengths = {name: 0.0 for name in phantom_layers}
         self._layers = {}
@@ -221,6 +227,11 @@ class StaticMixer:
         self._phantom_strengths.update(strengths)
         self._update_targets()
 
+    def set_power(self, on):
+        """Fake power switch: off fades every layer to silence (over one block, so no click)."""
+        self._power = 1.0 if on else 0.0
+        self._update_targets()
+
     def _update_targets(self):
         for name, gain in self._layer_gains().items():
             self._layers[name]["target"] = gain
@@ -233,7 +244,7 @@ class StaticMixer:
         gains = {"hiss": self.HISS_MAX * avc, "crackle": self.CRACKLE_MAX * avc, "hum": self.HUM_GAIN}
         for name, strength in self._phantom_strengths.items():
             gains[name] = self.PHANTOM_GAIN * strength
-        return gains
+        return {name: gain * self._power for name, gain in gains.items()}
 
     def _audio_callback(self, outdata, frames, time_info, status):
         out = np.zeros(frames, dtype=np.float32)
@@ -340,6 +351,53 @@ class FS42Client:
     def tune(self, channel_number):
         return self._get(f"/player/channels/{int(channel_number)}")
 
+    def volume(self, up):
+        """One relative volume step (FS42 moves the system volume 2%, and stops at 0 and 100)."""
+        return self._get("/player/volume/up" if up else "/player/volume/down")
+
+
+class VolumeWorker:
+    """Sends volume clicks to FS42 one at a time on a background thread,
+    so the tuning loop never waits on FS42 (or the amixer it runs)."""
+
+    def __init__(self, fs42):
+        self.fs42 = fs42
+        self.error = None           # last failure, for display; cleared by the next success
+        self._pending = 0           # net clicks not yet sent (+ up, - down)
+        self._running = True
+        self._wake = threading.Condition()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def add(self, steps):
+        if steps:
+            with self._wake:
+                self._pending += steps
+                self._wake.notify()
+
+    def _run(self):
+        while True:
+            with self._wake:
+                while self._running and self._pending == 0:
+                    self._wake.wait()
+                if not self._running:
+                    return
+                up = self._pending > 0
+                self._pending += -1 if up else 1
+            try:
+                self.fs42.volume(up)
+                self.error = None
+            except Exception as e:
+                self.error = f"FS42 volume {'up' if up else 'down'} failed: {e}"
+                with self._wake:
+                    self._pending = 0   # FS42 is unhappy: don't pile up a backlog of clicks
+
+    def stop(self):
+        with self._wake:
+            self._running = False
+            self._wake.notify()
+        self._thread.join(timeout=3.0)
+
 
 def knob_to_dial(raw):
     """Map a raw tuning knob reading onto the dial, using the calibration constants."""
@@ -359,14 +417,15 @@ def lamp_state(seconds_on):
 _last_status_log = 0.0
 
 
-def show_status(position, strength, channel, drift, chassis=None):
+def show_status(position, strength, channel, drift, powered, chassis=None):
     """One status line: rewritten in place on a terminal, rate-limited lines otherwise (e.g. a service log)."""
     global _last_status_log
     tuned = f"ch {channel}" if channel is not None else "-"
-    line = f"Dial: {position:6.2f}  signal: {strength:.2f}  drift: {drift:+.2f}  FS42: {tuned:<6}"
+    line = (f"Dial: {position:6.2f}  signal: {strength:.2f}  drift: {drift:+.2f}  FS42: {tuned:<6}"
+            f"  power: {'on ' if powered else 'off'}")
     if chassis is not None:
         link = "up" if chassis.connected else "--"
-        line += f"  tune: {chassis.tune_raw}  volume: {chassis.volume_raw}  pico: {link}"
+        line += f"  tune: {chassis.tune_raw}  pico: {link}"
     if sys.stdout.isatty():
         print(f"\r{line}\033[K", end="", flush=True)
     elif time.monotonic() - _last_status_log >= STATUS_LOG_SECONDS:
@@ -443,6 +502,10 @@ def main():
     station.set_signal(strength)
     sent_strength = strength  # what mpv last got
 
+    volume = VolumeWorker(fs42)
+    powered = True            # the fake power switch (push the volume knob); starts on
+    last_volume_error = None
+
     fd = old_settings = None
     live = None
     display = None
@@ -455,11 +518,20 @@ def main():
                 "signal": strength,
                 "drift": dial.drift.offset,
                 "fs42": tuned_channel,
-                "phantom": max(dial.phantom_strengths().values(), default=0.0),
+                "phantom": max(dial.phantom_strengths().values(), default=0.0) if powered else 0.0,
+                "power": powered,
             }
             live.update(display.render(dial.position, message, debug), refresh=True)
         else:
-            show_status(dial.position, strength, tuned_channel, dial.drift.offset, chassis)
+            show_status(dial.position, strength, tuned_channel, dial.drift.offset, powered, chassis)
+
+    def report(text):
+        """An error: on the dial face's message line, or printed on its own line."""
+        nonlocal message
+        if live:
+            message = text
+        else:
+            print(f"\n{text}")
 
     try:
         mixer.start()
@@ -473,37 +545,62 @@ def main():
             live = Live(display.render(dial.position), console=display.console, auto_refresh=False)
             live.start()
         else:
-            print("Tuning from the slide pot. Ctrl-C to quit")
+            print("Tuning from the slide pot; push the volume knob for power. Ctrl-C to quit")
         show()
         powered_on = last_tick = time.monotonic()
         last_knobs = None
 
         while True:
             now = time.monotonic()
-            drifted = dial.drift.update(now - last_tick)
+            elapsed = now - last_tick
             last_tick = now
 
+            # read the controls
             if args.ui:
-                direction, quit_requested = get_direction(read_keys())
+                direction, volume_steps, presses, quit_requested = parse_keys(read_keys())
                 if quit_requested:
                     break
                 moved = dial.tune(direction)
                 knobs_changed = False
             else:
-                knobs = (chassis.tune_raw, chassis.volume_raw, chassis.connected)
+                volume_steps = chassis.take_volume_steps()
+                presses = chassis.take_presses()
+                knobs = (chassis.tune_raw, chassis.connected)
                 knobs_changed = knobs != last_knobs
                 last_knobs = knobs
                 moved = chassis.tune_raw is not None and dial.set_position(knob_to_dial(chassis.tune_raw))
-                chassis.send_lamp(*lamp_state(now - powered_on))
 
-            if moved or drifted:
+            # fake power: two presses within one tick cancel out
+            power_changed = presses % 2 == 1
+            if power_changed:
+                powered = not powered
+                mixer.set_power(powered)
+                if powered:
+                    dial.drift = TuningDrift(seconds=args.warmup)   # a cold set again
+                    powered_on = now
+                else:
+                    strength = 0.0
+                    station.set_signal(0.0)   # our filter only: mpv and system volume untouched
+                    sent_strength = 0.0
+
+            drifted = False
+            if powered:
+                drifted = dial.drift.update(elapsed)
+                volume.add(volume_steps)
+            # (while off, the dial still moves but nothing listens, and volume clicks are dropped)
+
+            if chassis:
+                chassis.send_lamp(*lamp_state(now - powered_on)) if powered else chassis.send_lamp(0.0, LAMP_FLICKER)
+
+            if powered and (moved or drifted or power_changed):
                 strength = dial.signal_strength()
                 mixer.set_signal(strength)
                 mixer.set_phantoms(dial.phantom_strengths())
 
                 # mpv: every dial move, but drift only when it adds up (or has just settled)
                 settled = dial.drift.offset == 0.0
-                if moved or abs(strength - sent_strength) >= MPV_MIN_CHANGE or (settled and strength != sent_strength):
+                if (moved or power_changed or abs(strength - sent_strength) >= MPV_MIN_CHANGE
+                        or (settled and strength != sent_strength)):
                     station.set_signal(strength)
                     sent_strength = strength
 
@@ -515,12 +612,15 @@ def main():
                         tuned_channel = nearest
                         message = None
                     except Exception as e:
-                        if live:
-                            message = f"FS42 tune failed: {e}"
-                        else:
-                            print(f"\nFS42 tune to {nearest} failed: {e}")
+                        report(f"FS42 tune to {nearest} failed: {e}")
 
-            if moved or drifted or knobs_changed:
+            volume_error = volume.error
+            new_error = volume_error is not None and volume_error != last_volume_error
+            if new_error:
+                report(volume_error)
+            last_volume_error = volume_error
+
+            if moved or drifted or knobs_changed or power_changed or new_error:
                 show()
 
             time.sleep(TICK_SECONDS)
@@ -530,6 +630,7 @@ def main():
         if live:
             live.stop()
         mixer.stop()
+        volume.stop()
         station.close()
         if chassis:
             chassis.close()

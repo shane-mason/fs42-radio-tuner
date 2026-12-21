@@ -40,23 +40,24 @@ class TunerDisplay:
 
     @staticmethod
     def _debug_row(debug):
-        """DIAL 101.25  SIG 0.52 [#####.....]  DRIFT -0.84  CH 104  PH 0.00"""
+        """PWR ON   DIAL 101.25  SIG 0.52 [#####.....]  DRIFT -0.84  CH 104  PH 0.00"""
         signal = debug["signal"]
         filled = round(signal * DEBUG_BAR_WIDTH)
         bar = "#" * filled + "." * (DEBUG_BAR_WIDTH - filled)
         channel = str(debug["fs42"]) if debug["fs42"] is not None else "-"
+        power = "ON " if debug.get("power", True) else "OFF"
         return Text(
-            f"DIAL {debug['dial']:6.2f}  SIG {signal:.2f} [{bar}]  "
+            f"PWR {power}  DIAL {debug['dial']:6.2f}  SIG {signal:.2f} [{bar}]  "
             f"DRIFT {debug['drift']:+.2f}  CH {channel:<4}  PH {debug['phantom']:.2f}"
         )
 
     def render(self, position, message=None, debug=None):
-        """debug, if given: dict with dial, signal, drift, fs42 (channel or None) and phantom."""
+        """debug, if given: dict with dial, signal, drift, fs42 (channel or None), phantom and power."""
         width = max(20, self.console.width - 2)
         rows = [self._scale_row(width), self._tick_row(width), self._needle_row(position, width)]
         if debug:
             rows.append(self._debug_row(debug))
         if message:
             rows.append(Text(message))
-        rows.append(Text("</> tune  q quit"))
+        rows.append(Text("</> tune  ^/v volume  space power  q quit"))
         return Group(*rows)

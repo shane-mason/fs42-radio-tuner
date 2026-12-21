@@ -18,7 +18,8 @@ Sliding the tuning knob moves across an AM dial (55–160, i.e. 550–1600 kHz).
 - Raspberry Pi Zero 2 W running Raspberry Pi OS Lite, with FieldStation42 in headless mode
 - MAX98357A I2S class-D amp plus a speaker
 - Raspberry Pi Pico running CircuitPython
-- 10k linear slide pot for tuning (B10K, 100 mm travel), plus a pot for volume
+- 10k linear slide pot for tuning (B10K, 100 mm travel)
+- Rotary encoder with a push switch (5 pins, with clicks) for volume and power
 - SparkFun Lumenati 8-stick (APA102C / DotStar)
 - Schottky diode (e.g. 1N5817) on the Pico's power feed (see below)
 - Optional: 74AHCT125 level shifter for the LED data/clock lines
@@ -114,7 +115,8 @@ aplay layers/crackle.wav
 *Check:*
 - The dial face appears. If it says it's waiting for mpv, FS42 isn't up yet.
 - Arrow keys tune: static between stations, a station fading in as you land on it.
-- FS42's volume up/down changes both the station and the static.
+- ↑ ↓ change the volume (through FS42's volume API), for both the station and the static.
+- Space switches the set off (everything fades to silence, `PWR OFF`) and back on (the warm-up drift starts again).
 
 FieldStation42's mute won't work with this setup: `softvol` has no mute switch.
 
@@ -126,19 +128,30 @@ FieldStation42's mute won't work with this setup: `softvol` has no mute switch.
 3. Copy `pico/code.py` to `CIRCUITPY/code.py`.
 4. Open the USB serial console: `tio /dev/ttyACM0`, `screen /dev/ttyACM0 115200`, or Mu.
 
-*Check:* `chassis: started`, then a line every second: `tune … volume … lamp … link down`. The knob numbers wander while nothing is connected.
+*Check:* `chassis: started`, then a line every second: `tune … volume clicks … presses … lamp … link down`. The `tune` number wanders while nothing is connected.
 
 **Step 10. Wire the knobs.**
 
-| Pot | Pico |
+| Tuning pot | Pico |
 |---|---|
-| Tuning pot end 1 | 3V3 OUT (pin 36) |
-| Tuning pot end 2 | AGND (pin 33) |
-| Tuning pot wiper | GP26 / ADC0 (pin 31) |
-| Volume pot ends | same as tuning (3V3 OUT / AGND) |
-| Volume pot wiper | GP27 / ADC1 (pin 32) |
+| End 1 | 3V3 OUT (pin 36) |
+| End 2 | AGND (pin 33) |
+| Wiper (middle) | GP26 / ADC0 (pin 31) |
 
-*Check:* in the console, `tune` and `volume` sweep from near 0 to near 65535 across each pot's travel, and sit still when you leave them.
+| Volume/power encoder | Pico |
+|---|---|
+| A (one side of the 3-pin row) | GP4 (pin 6) |
+| C (middle of the 3-pin row) | GND (pin 8) |
+| B (other side of the 3-pin row) | GP5 (pin 7) |
+| Switch, either leg (2-pin side) | GP6 (pin 9) |
+| Switch, other leg | GND (pin 8 or any GND) |
+
+The Pico's internal pull-ups are used, so no resistors are needed. A and B must be on neighbouring GPIOs.
+
+*Check:* in the console:
+- `tune` sweeps from near 0 to near 65535 across the slider's travel, and sits still when you leave it.
+- `volume clicks` goes up by one per click turning clockwise, and down turning back. If it runs backwards, set `ENCODER_REVERSED = True` (or swap A and B). If one click moves it by 2, or only every other click counts, change `ENCODER_DIVISOR` (2 instead of 4).
+- Pushing the knob prints `chassis: power button pressed`, once per push.
 
 **Step 11. Connect the Pico to the Pi.**
 1. Add to `/boot/firmware/config.txt`:
@@ -158,7 +171,7 @@ FieldStation42's mute won't work with this setup: `softvol` has no mute switch.
 
    The diode (e.g. 1N5817, stripe towards the Pico) stops USB's 5V from flowing back into the Pi when the Pico is also plugged into a computer. With the diode you can keep the USB console open. Without one, disconnect the VSYS wire before plugging in USB.
 
-*Check:* start FS42, then `./run.sh` (no `--ui`). The status line shows `pico: up`, and `tune:` changes as you slide the knob. The Pico console says `chassis: link up`. If the tuner says it can't open `/dev/serial0`, recheck step 11.2.
+*Check:* start FS42, then `./run.sh` (no `--ui`). The status line shows `pico: up`, and `tune:` changes as you slide the knob. Turning the volume knob changes the volume, and pushing it switches `power:` off and on. The Pico console says `chassis: link up`. If the tuner says it can't open `/dev/serial0`, recheck step 11.2.
 
 **Step 12. Calibrate the tuning knob.** Watch `tune:` in the status line with the slider at each end of its travel. Put those numbers in `TUNE_RAW_MIN` and `TUNE_RAW_MAX`, so the full travel covers 55–160. If the dial runs backwards, set `TUNE_REVERSED = True` rather than swapping wires.
 
@@ -196,8 +209,10 @@ PHANTOMS = [
 ./run.sh --warmup 20     # shorter warm-up drift for testing (0 = none)
 ```
 
-- **Default mode** prints a status line: dial, signal, drift, FS42 channel, raw knob values, and Pico link state. Run in a terminal, it updates in place. Run as a service, it logs at most one line a second. It stops cleanly on Ctrl-C or SIGTERM.
-- **`--ui`** shows the dial face with a debug line underneath. ← → tune in 0.25 steps; `q` quits.
+- **Default mode** prints a status line: dial, signal, drift, FS42 channel, power, raw tuning knob value, and Pico link state. Run in a terminal, it updates in place. Run as a service, it logs at most one line a second. It stops cleanly on Ctrl-C or SIGTERM.
+- **`--ui`** shows the dial face with a debug line underneath. ← → tune in 0.25 steps, ↑ ↓ change the volume, space is power, `q` quits.
+- **Volume:** each click of the encoder (or ↑ ↓) is one step of FieldStation42's volume API, which moves the system volume 2% and stops at 0 and 100. Clicks are sent on a background thread, so spinning fast never stalls the tuning.
+- **Power** is a fake on/off. Off fades the static and the station to silence (through the tuner's own filter, not mpv's or the system volume) and puts the lamp out. FS42 keeps playing unheard. The dial still moves while off, but nothing is tuned and volume clicks are ignored. On is a cold start: the lamp glows up again and the warm-up drift starts over. The set starts on.
 - If mpv isn't up yet, the tuner waits for its socket.
 
 Calibrate the tuning knob as in step 12.
@@ -208,12 +223,12 @@ Plain text lines over UART, 115200 baud:
 
 | Direction | Line | Meaning |
 |---|---|---|
-| Pico → Pi | `K 41230 20311` | tuning and volume knobs, raw 0–65535, smoothed. Sent when either moves, and at least every 0.5 s. |
+| Pico → Pi | `K 41230` | tuning knob, raw 0–65535, smoothed. Sent when it moves, and at least every 0.5 s. |
+| Pico → Pi | `V +2` | volume encoder clicks since the last `V` line (+ up, − down). Sent when it turns. |
+| Pico → Pi | `P` | power button pressed. The Pi keeps the on/off state. |
 | Pi → Pico | `L 0.600 0.080` | lamp brightness and flicker, 0–1. Sent when they change, and at least every 1 s. |
 
 If the Pico hears nothing for 3 seconds, it fades the lamp out. When the tuner quits, it sends `L 0 0`.
-
-The volume knob is read and shown, but not used yet. It will set FieldStation42's volume once FS42's API accepts an absolute level.
 
 ## Files
 

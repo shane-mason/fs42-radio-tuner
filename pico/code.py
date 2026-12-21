@@ -1,9 +1,11 @@
 """Radio chassis controller for the FS42 analog tuner (CircuitPython, Raspberry Pi Pico).
 
-Reads the knobs (tuning, volume) and drives the dial lamp (APA102 / DotStar stick).
+Reads the tuning pot and the volume/power encoder, and drives the dial lamp (APA102 / DotStar stick).
 Talks to the Pi over UART with plain text lines:
 
-    Pico -> Pi:  K <tune> <volume>          raw knob values, 0-65535 (smoothed)
+    Pico -> Pi:  K <tune>                   raw tuning knob value, 0-65535 (smoothed)
+    Pico -> Pi:  V <+n|-n>                  volume encoder clicks since the last V line
+    Pico -> Pi:  P                          power button pressed
     Pi -> Pico:  L <brightness> <flicker>   lamp target, each 0-1
 
 Debug output goes to the USB serial console (print).
@@ -15,11 +17,15 @@ import time
 import analogio
 import board
 import busio
+import keypad
+import rotaryio
 import adafruit_dotstar
 
 # --- pins: change these to suit your wiring ---
 TUNE_PIN = board.GP26           # ADC0
-VOLUME_PIN = board.GP27         # ADC1
+ENCODER_A_PIN = board.GP4       # volume encoder A ...
+ENCODER_B_PIN = board.GP5       # ... and B: must be neighbouring GPIOs (RP2040 rotaryio)
+POWER_BUTTON_PIN = board.GP6    # encoder push switch (other leg to GND)
 LAMP_CLOCK_PIN = board.GP2      # DotStar CI (SPI0 SCK)
 LAMP_DATA_PIN = board.GP3       # DotStar DI (SPI0 MOSI)
 UART_TX_PIN = board.GP0         # -> Pi GPIO 15 (RXD)
@@ -37,14 +43,17 @@ LINK_TIMEOUT = 3.0              # seconds without a lamp message before fading o
 KNOB_SAMPLES = 32               # ADC reads averaged per measurement
 KNOB_SMOOTHING = 0.3            # 0-1: weight of the newest measurement (lower = smoother, slower)
 KNOB_DEADBAND = 24              # raw units a knob must move before we send it
-HEARTBEAT_SECONDS = 0.5         # send knobs at least this often, even if unchanged
+HEARTBEAT_SECONDS = 0.5         # send the tuning knob at least this often, even if unchanged
+ENCODER_DIVISOR = 4             # encoder counts per click (try 2 if one click moves 2 steps or every other click is lost)
+ENCODER_REVERSED = False        # True if clockwise turns the volume down
 
 FRAME_SECONDS = 0.02            # main loop period
 DEBUG_SECONDS = 1.0             # debug print period
 
 
 tune_in = analogio.AnalogIn(TUNE_PIN)
-volume_in = analogio.AnalogIn(VOLUME_PIN)
+volume_encoder = rotaryio.IncrementalEncoder(ENCODER_A_PIN, ENCODER_B_PIN, divisor=ENCODER_DIVISOR)
+power_button = keypad.Keys((POWER_BUTTON_PIN,), value_when_pressed=False, pull=True)  # debounced
 uart = busio.UART(UART_TX_PIN, UART_RX_PIN, baudrate=UART_BAUD, timeout=0)
 lamp = adafruit_dotstar.DotStar(LAMP_CLOCK_PIN, LAMP_DATA_PIN, LAMP_COUNT, brightness=1.0, auto_write=False)
 
@@ -78,9 +87,10 @@ def parse_lamp(line):
 
 def main():
     tune = read_knob(tune_in)
-    volume = read_knob(volume_in)
-    sent_tune = sent_volume = None
+    sent_tune = None
     last_sent = 0.0
+    sent_clicks = volume_encoder.position   # encoder count already reported
+    presses = 0
 
     target_brightness = 0.0
     flicker = 0.0
@@ -98,15 +108,29 @@ def main():
         elapsed = now - last_frame
         last_frame = now
 
-        # knobs: average, smooth, and send when they move (or as a heartbeat)
+        # tuning knob: average, smooth, and send when it moves (or as a heartbeat)
         tune += (read_knob(tune_in) - tune) * KNOB_SMOOTHING
-        volume += (read_knob(volume_in) - volume) * KNOB_SMOOTHING
-        moved = (sent_tune is None
-                 or abs(tune - sent_tune) >= KNOB_DEADBAND
-                 or abs(volume - sent_volume) >= KNOB_DEADBAND)
-        if moved or now - last_sent >= HEARTBEAT_SECONDS:
-            uart.write(f"K {int(tune)} {int(volume)}\n".encode())
-            sent_tune, sent_volume, last_sent = tune, volume, now
+        if sent_tune is None or abs(tune - sent_tune) >= KNOB_DEADBAND or now - last_sent >= HEARTBEAT_SECONDS:
+            uart.write(f"K {int(tune)}\n".encode())
+            sent_tune, last_sent = tune, now
+
+        # volume encoder: send the clicks turned since last time
+        clicks = volume_encoder.position
+        if clicks != sent_clicks:
+            steps = clicks - sent_clicks
+            if ENCODER_REVERSED:
+                steps = -steps
+            uart.write(f"V {steps:+d}\n".encode())
+            sent_clicks = clicks
+
+        # power button: report each press; the Pi decides what it means
+        event = power_button.events.get()
+        while event:
+            if event.pressed:
+                uart.write(b"P\n")
+                presses += 1
+                print("chassis: power button pressed")
+            event = power_button.events.get()
 
         # lamp messages from the Pi
         waiting = uart.in_waiting
@@ -137,8 +161,8 @@ def main():
 
         if now - last_debug >= DEBUG_SECONDS:
             link = "up" if last_lamp_message is not None else "down"
-            print(f"tune {int(tune):5d}  volume {int(volume):5d}  lamp {brightness:.2f}->{target_brightness:.2f}"
-                  f"  flicker {flicker:.2f}  link {link}")
+            print(f"tune {int(tune):5d}  volume clicks {volume_encoder.position:+d}  presses {presses}"
+                  f"  lamp {brightness:.2f}->{target_brightness:.2f}  flicker {flicker:.2f}  link {link}")
             last_debug = now
 
         time.sleep(FRAME_SECONDS)
