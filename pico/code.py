@@ -1,4 +1,4 @@
-"""Radio chassis controller for the FS42 analog tuner (CircuitPython, Raspberry Pi Pico).
+"""Radio chassis controller for the FS42 analog tuner (CircuitPython, Raspberry Pi Pico or Pico 2).
 
 Reads the tuning pot and the volume/power encoder, and drives the dial lamp (APA102 / DotStar stick).
 Talks to the Pi over UART with plain text lines:
@@ -24,7 +24,7 @@ import adafruit_dotstar
 # --- pins: change these to suit your wiring ---
 TUNE_PIN = board.GP26           # ADC0
 ENCODER_A_PIN = board.GP4       # volume encoder A ...
-ENCODER_B_PIN = board.GP5       # ... and B: must be neighbouring GPIOs (RP2040 rotaryio)
+ENCODER_B_PIN = board.GP5       # ... and B: must be neighbouring GPIOs (rotaryio on Pico / Pico 2)
 POWER_BUTTON_PIN = board.GP6    # encoder push switch (other leg to GND)
 LAMP_CLOCK_PIN = board.GP2      # DotStar CI (SPI0 SCK)
 LAMP_DATA_PIN = board.GP3       # DotStar DI (SPI0 MOSI)

@@ -17,7 +17,7 @@ Sliding the tuning knob moves across an AM dial (55–160, i.e. 550–1600 kHz).
 
 - Raspberry Pi Zero 2 W running Raspberry Pi OS Lite, with FieldStation42 in headless mode
 - MAX98357A I2S class-D amp plus a speaker
-- Raspberry Pi Pico running CircuitPython
+- Raspberry Pi Pico or Pico 2 running CircuitPython (same pinout; everything here works on both)
 - 10k linear slide pot for tuning (B10K, 100 mm travel)
 - Rotary encoder with a push switch (5 pins, with clicks) for volume and power
 - SparkFun Lumenati 8-stick (APA102C / DotStar)
@@ -123,7 +123,7 @@ FieldStation42's mute won't work with this setup: `softvol` has no mute switch.
 ### Part 3: the chassis (Pico, knobs, lamp)
 
 **Step 9. Set up the Pico,** on its own, plugged into your computer by USB.
-1. Install CircuitPython: download the Pico `.uf2` from circuitpython.org, hold BOOTSEL while plugging it in, and copy the file onto it.
+1. Install CircuitPython: download the `.uf2` for your board from circuitpython.org (Pico and Pico 2 have different files), hold BOOTSEL while plugging it in, and copy the file onto it.
 2. Install the DotStar library: either `circup install adafruit_dotstar`, or copy `adafruit_dotstar.mpy` and `adafruit_pixelbuf.mpy` from the Adafruit CircuitPython bundle into `CIRCUITPY/lib/`.
 3. Copy `pico/code.py` to `CIRCUITPY/code.py`.
 4. Open the USB serial console: `tio /dev/ttyACM0`, `screen /dev/ttyACM0 115200`, or Mu.
