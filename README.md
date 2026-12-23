@@ -103,6 +103,8 @@ env/bin/python build_layers.py   # builds the static (and phantom) layers into l
 ```
 `layers/` and `samples/` are git-ignored. Rebuild the layers after changing `PHANTOMS` or replacing a sample (see [Phantom stations](#phantom-stations)).
 
+- **`OSError: PortAudio library not found`:** sounddevice needs the system PortAudio library, which pip can't install. Run `sudo apt install libportaudio2` (it's in step 1). No need to reinstall the env afterwards.
+
 **Step 7. Hear the static.**
 ```
 aplay layers/hiss.wav
