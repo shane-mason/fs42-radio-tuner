@@ -276,6 +276,7 @@ class StationAudio:
         self._strength = 0.0
         self._lock = threading.Lock()   # one full set of updates at a time, always for the latest strength
         self.mpv = MPV(start_mpv=False, ipc_socket=socket_path)
+        self.connected = True
         self._remove_filter()
         self.mpv.command("af", "add", self._filter_chain())
         self.mpv.bind_event("playback-restart", self._on_playback_restart)
@@ -295,11 +296,15 @@ class StationAudio:
             pass  # wasn't there
 
     def _send(self, target, command, value):
-        """Send one live update. Returns False if mpv rejected it (e.g. mid file load)."""
+        """Send one live update. Returns False if mpv rejected it (e.g. mid file load)
+        or if the connection is broken."""
         try:
             self.mpv.command("af-command", self.LABEL, command, f"{value:.4f}", target)
             return True
-        except MPVError:
+        except (MPVError, BrokenPipeError, OSError) as e:
+            # If it's a pipe/OS error, the connection is lost
+            if isinstance(e, (BrokenPipeError, OSError)):
+                self.connected = False
             return False
 
     def _apply(self):
@@ -554,6 +559,20 @@ def main():
             now = time.monotonic()
             elapsed = now - last_tick
             last_tick = now
+
+            # --- Connection Check ---
+            if not station.connected:
+                report("Connection lost to mpv. Retrying...")
+                time.sleep(1)
+                try:
+                    station.close()
+                    station = StationAudio()
+                    station.connected = True
+                    report("Reconnected to mpv.")
+                except Exception:
+                    pass # Just loop again and try next second
+                continue
+            # -------------------------
 
             # read the controls
             if args.ui:
