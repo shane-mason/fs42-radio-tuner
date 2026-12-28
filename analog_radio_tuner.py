@@ -16,35 +16,52 @@ import numpy as np
 import sounddevice as sd
 from python_mpv_jsonipc import MPV, MPVError
 
-FS42_API_KEY = "mykey"
-FS42_URL = "http://localhost:4242"
-MPV_SOCKET = "/home/wrongdog/scratch/FieldStation42/runtime/mpv.socket"
-DIAL_MIN = 55
-DIAL_MAX = 160
-DIAL_STEP = 0.25
-TICK_SECONDS = 0.1
+def load_config(config_path="config.json"):
+    """Load configuration from a JSON file. Return an empty dict if file not found."""
+    if not os.path.exists(config_path):
+        return {}
+    try:
+        with open(config_path, "r") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, IOError):
+        return {}
 
-DEFAULT_CHANNEL_POSITIONS = [59, 72, 88, 104, 124, 143]
+config = load_config()
 
-STATION_WIDTH = 4.0     # dial units over which a station fades in
+# --- Configuration ---
+# Values are loaded from config.json, falling back to defaults if keys are missing.
+
+FS42_API_KEY = config.get("FS42_API_KEY", "mykey")
+FS42_URL = config.get("FS42_URL", "http://localhost:4242")
+MPV_SOCKET = config.get("MPV_SOCKET", "/home/wrongdog/scratch/FieldStation42/runtime/mpv.socket")
+
+DIAL_MIN = config.get("DIAL_MIN", 55)
+DIAL_MAX = config.get("DIAL_MAX", 160)
+DIAL_STEP = config.get("DIAL_STEP", 0.25)
+TICK_SECONDS = config.get("TICK_SECONDS", 0.1)
+
+DEFAULT_CHANNEL_POSITIONS = config.get("DEFAULT_CHANNEL_POSITIONS", [59, 72, 88, 104, 124, 143])
+
+STATION_WIDTH = config.get("STATION_WIDTH", 4.0)
 
 # Warm-up drift: a cold set is tuned a little high, so stations sit below their
 # numbers and creep up into place as it warms.
-WARMUP_OFFSET = -1.2    # dial units, at power-on
-WARMUP_SECONDS = 180    # time to drift back to the declared positions
-DRIFT_SETTLE = 0.05     # within this of the target, snap to it and stop
-MPV_MIN_CHANGE = 0.01   # only send mpv a new strength when it moved at least this much
+WARMUP_OFFSET = config.get("WARMUP_OFFSET", -1.2)
+WARMUP_SECONDS = config.get("WARMUP_SECONDS", 180)
+DRIFT_SETTLE = config.get("DRIFT_SETTLE", 0.05)
+MPV_MIN_CHANGE = config.get("MPV_MIN_CHANGE", 0.01)
 
 # --- chassis: the Pico that reads the knobs and drives the dial lamp (default mode) ---
-CHASSIS_SERIAL_PORT = "/dev/serial0"   # Pi UART on GPIO 14/15
-CHASSIS_SERIAL_BAUD = 115200
-TUNE_RAW_MIN = 300       # raw knob reading at the low end of the slider's travel...
-TUNE_RAW_MAX = 65200     # ...and at the high end (pots never quite reach 0 / 65535)
-TUNE_REVERSED = False    # True if the slider reads backwards
-LAMP_BRIGHTNESS = 0.6    # dial lamp level once warmed up (0-1)
-LAMP_WARMUP_SECONDS = 15 # lamp glows up from dark like tube heaters
-LAMP_FLICKER = 0.08      # 0-1: how much the lamp wavers
-STATUS_LOG_SECONDS = 1.0 # when output isn't a terminal: at most one status line this often
+CHASSIS_SERIAL_PORT = config.get("CHASSIS_SERIAL_PORT", "/dev/serial0")
+CHASSIS_SERIAL_BAUD = config.get("CHASSIS_SERIAL_BAUD", 115200)
+TUNE_RAW_MIN = config.get("TUNE_RAW_MIN", 300)
+TUNE_RAW_MAX = config.get("TUNE_RAW_MAX", 65200)
+TUNE_REVERSED = config.get("TUNE_REVERSED", False)
+LAMP_BRIGHTNESS = config.get("LAMP_BRIGHTNESS", 0.6)
+LAMP_WARMUP_SECONDS = config.get("LAMP_WARMUP_SECONDS", 15)
+LAMP_FLICKER = config.get("LAMP_FLICKER", 0.08)
+STATUS_LOG_SECONDS = config.get("STATUS_LOG_SECONDS", 1.0)
+
 
 # Distant stations that never come in clearly. Each needs "position" and "source"
 # (a recording in samples/); "width" and "cap" are optional.
